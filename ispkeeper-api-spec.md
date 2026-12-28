@@ -10,7 +10,7 @@ https://api.anatod.ar/api/
 - Additional required header: `X-Requested-With: XMLHttpRequest`
 
 ## General Pattern
-- REST JSON, paginated with `page` and `per_page` (default 50)
+- REST JSON, paginated with `page`. `per_page` is documented but ignored: pages always have 100 rows (verified 2026-12-28)
 - Expandable relations via query param `relaciones` (e.g.: `relaciones=cli,usu`)
 - Date filters: `altaDesde`, `altaHasta` (date format)
 - Text search: `q`
@@ -27,7 +27,7 @@ List clients.
 Query params:
 - `relaciones` (string, default: "cat,subz") - See references
 - `page` (string) - Page number
-- `per_page` (string, default: "50") - Records per page
+- `per_page` (string) - Ignored by the API, always 100
 - `borrado` (enum: "1"|"0", default: "0") - Deleted filter
 - `cortado` (enum: "Y"|"N", default: "N") - Cut-off filter
 - `altaDesde` (date) - Created from date
@@ -242,7 +242,7 @@ FTTx Port - Get NAP Box, PON, and Backbone
 #### GET /api/precintos
 Seals - List. Query: `libre` (Y|N, default Y), `q`
 
-All FTTx lists are paginated (`page`, `per_page`); without `per_page` the API returns up to 1000 rows.
+All FTTx lists are paginated (`page`, `per_page`); `per_page` is ignored, 100 rows per page.
 
 ---
 

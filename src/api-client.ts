@@ -14,8 +14,23 @@ interface RequestParams {
 
 type Paging = { page?: number; per_page?: number };
 
-// Upper bound when walking a client's invoices/collections/tickets/additionals (50 records/page).
+// The API ignores per_page and always serves this many rows per page (verified 2026-12-28).
+const API_PAGE_SIZE = 100;
+const DEFAULT_PER_PAGE = 25;
+export const MAX_PER_PAGE = 100;
+
+// Upper bound when walking a client's invoices/collections/tickets/additionals.
 const MAX_CLIENT_PAGES = 40;
+
+const REQUEST_TIMEOUT_MS = 45_000;
+const MAX_ERROR_BODY = 500;
+
+type Paginator = { data: unknown[]; per_page?: number; last_page?: number; total?: number; [key: string]: unknown };
+
+function isPaginator(value: unknown): value is Paginator {
+  return !!value && typeof value === "object"
+    && Array.isArray((value as Paginator).data) && "last_page" in value;
+}
 
 export class ISPKeeperClient {
   private headers: Record<string, string>;
@@ -48,16 +63,72 @@ export class ISPKeeperClient {
     const response = await fetch(url.toString(), {
       method: "GET",
       headers: this.headers,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    }).catch((error: unknown) => {
+      if (error instanceof Error && error.name === "TimeoutError") {
+        throw new Error(`ISPKeeper API did not answer within ${REQUEST_TIMEOUT_MS / 1000}s`);
+      }
+      throw error;
     });
 
     if (!response.ok) {
-      const body = await response.text().catch(() => "");
+      const body = (await response.text().catch(() => "")).slice(0, MAX_ERROR_BODY);
       throw new Error(
         `ISPKeeper API error: ${response.status} ${response.statusText}${body ? ` - ${body}` : ""}`
       );
     }
 
     return response.json();
+  }
+
+  /**
+   * GET a paginated list honouring page/per_page, which the API does not: it reads the fixed-size
+   * API page(s) that cover the requested window and returns just that window, with the paginator
+   * fields recalculated for it. Responses that are not a paginator are returned untouched.
+   */
+  async list(endpoint: string, params?: RequestParams & Paging): Promise<unknown> {
+    const { page: rawPage, per_page: rawSize, ...query } = params ?? {};
+    const page = Math.max(1, Math.trunc(rawPage ?? 1));
+    const size = Math.min(MAX_PER_PAGE, Math.max(1, Math.trunc(rawSize ?? DEFAULT_PER_PAGE)));
+    const offset = (page - 1) * size;
+
+    let apiSize = API_PAGE_SIZE;
+    let apiPage = Math.floor(offset / apiSize) + 1;
+    let response = await this.get(endpoint, { ...query, page: apiPage });
+    if (!isPaginator(response)) return response;
+
+    // Should the API ever change its page size, re-aim using the size it reports.
+    const reported = Number(response.per_page);
+    if (reported > 0 && reported !== apiSize) {
+      apiSize = reported;
+      const target = Math.floor(offset / apiSize) + 1;
+      if (target !== apiPage) {
+        apiPage = target;
+        response = await this.get(endpoint, { ...query, page: apiPage });
+        if (!isPaginator(response)) return response;
+      }
+    }
+
+    const total = Number(response.total ?? 0);
+    const apiLastPage = Number(response.last_page ?? 1);
+    const rows = response.data.slice(offset - (apiPage - 1) * apiSize);
+    while (rows.length < size && apiPage < apiLastPage) {
+      const next = await this.get(endpoint, { ...query, page: ++apiPage });
+      if (!isPaginator(next) || next.data.length === 0) break;
+      rows.push(...next.data);
+    }
+    const data = rows.slice(0, size);
+    const lastPage = Math.max(1, Math.ceil(total / size));
+    return {
+      current_page: page,
+      per_page: size,
+      last_page: lastPage,
+      total,
+      from: data.length ? offset + 1 : null,
+      to: data.length ? offset + data.length : null,
+      has_more: page < lastPage,
+      data,
+    };
   }
 
   // ─── Clients ────────────────────────────────────────────
@@ -75,10 +146,10 @@ export class ISPKeeperClient {
     ident?: string;
     cat?: number;
   }) {
-    return this.get("/clientes", {
+    return this.list("/clientes", {
       relaciones: params?.relaciones ?? "cat,subz",
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       borrado: params?.borrado ?? "0",
       cortado: params?.cortado,
       altaDesde: params?.altaDesde,
@@ -103,24 +174,23 @@ export class ISPKeeperClient {
   // ─── Client Services ────────────────────────────────────
 
   /**
-   * Client-scoped lists (facturas, cobranzas, tickets, adicionales) are paginated and the API
-   * ignores per_page there (facturas/cobranzas are fixed at 50). With `page` set, return that
+   * Client-scoped lists (facturas, cobranzas, tickets, adicionales). With `page` set, return that
    * page; without it, walk every page and return the first page's paginator with all records
    * merged into `data`, so a client's full history comes back in one call.
    */
   async getClientPaged(endpoint: string, params?: Paging) {
     if (params?.page !== undefined) {
-      return this.get(endpoint, { page: params.page, per_page: params.per_page });
+      return this.list(endpoint, params);
     }
-    const first = await this.get(endpoint, { page: 1, per_page: params?.per_page }) as {
+    const first = await this.get(endpoint, { page: 1 }) as {
       data?: unknown[]; last_page?: number; [key: string]: unknown;
     };
     const lastPage = Number(first?.last_page ?? 1);
-    if (!Array.isArray(first?.data) || lastPage <= 1) return first;
+    if (!Array.isArray(first?.data)) return first;
     const pages = Math.min(lastPage, MAX_CLIENT_PAGES);
     const records = [...first.data];
     for (let page = 2; page <= pages; page++) {
-      const next = await this.get(endpoint, { page, per_page: params?.per_page }) as { data?: unknown[] };
+      const next = await this.get(endpoint, { page }) as { data?: unknown[] };
       if (Array.isArray(next?.data)) records.push(...next.data);
     }
     return {
@@ -155,7 +225,7 @@ export class ISPKeeperClient {
     service: "internet" | "television" | "telefonia",
     params?: { page?: number; per_page?: number },
   ) {
-    return this.get(`/cliente/${clienteId}/conexiones/${service}`, {
+    return this.list(`/cliente/${clienteId}/conexiones/${service}`, {
       page: params?.page,
       per_page: params?.per_page,
     });
@@ -169,9 +239,9 @@ export class ISPKeeperClient {
     page?: number;
     per_page?: number;
   }) {
-    return this.get(`/cliente-log/${clienteId}`, {
+    return this.list(`/cliente-log/${clienteId}`, {
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
     });
   }
 
@@ -181,9 +251,9 @@ export class ISPKeeperClient {
     logDesde?: string;
     logHasta?: string;
   }) {
-    return this.get("/clientes-log", {
+    return this.list("/clientes-log", {
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       logDesde: params?.logDesde,
       logHasta: params?.logHasta,
     });
@@ -197,8 +267,8 @@ export class ISPKeeperClient {
     return this.get(`/cliente/${clienteId}/compromiso-pago/listado`);
   }
 
-  async listClientCategories() {
-    return this.get("/categorias-cliente");
+  async listClientCategories(params?: Paging) {
+    return this.list("/categorias-cliente", params);
   }
 
   // ─── Invoices ──────────────────────────────────────────
@@ -212,10 +282,10 @@ export class ISPKeeperClient {
     tipo?: string;
     puntoVenta?: string;
   }) {
-    return this.get("/facturas", {
+    return this.list("/facturas", {
       relaciones: params?.relaciones ?? "cli,usu",
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       altaDesde: params?.altaDesde,
       altaHasta: params?.altaHasta,
       tipo: params?.tipo ?? "FA,FX",
@@ -249,10 +319,10 @@ export class ISPKeeperClient {
     altaHasta?: string;
     usuario?: string;
   }) {
-    return this.get("/cobranzas", {
+    return this.list("/cobranzas", {
       relaciones: params?.relaciones ?? "cli,usu",
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       altaDesde: params?.altaDesde,
       altaHasta: params?.altaHasta,
       usuario: params?.usuario,
@@ -288,10 +358,10 @@ export class ISPKeeperClient {
     q?: string;
     suc?: number;
   }) {
-    return this.get("/conexiones-internet", {
+    return this.list("/conexiones-internet", {
       relaciones: params?.relaciones ?? "cli,suc",
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       tecnologia: params?.tecnologia,
       plan: params?.plan,
       altaDesde: params?.altaDesde,
@@ -311,9 +381,9 @@ export class ISPKeeperClient {
     page?: number;
     per_page?: number;
   }) {
-    return this.get(`/conexion-internet-log/${conexionId}`, {
+    return this.list(`/conexion-internet-log/${conexionId}`, {
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
     });
   }
 
@@ -323,9 +393,9 @@ export class ISPKeeperClient {
     logDesde?: string;
     logHasta?: string;
   }) {
-    return this.get("/conexiones-internet-log", {
+    return this.list("/conexiones-internet-log", {
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       logDesde: params?.logDesde,
       logHasta: params?.logHasta,
     });
@@ -343,10 +413,10 @@ export class ISPKeeperClient {
     habilitada?: "Y" | "N";
     cliente?: string;
   }) {
-    return this.get("/conexiones-television", {
+    return this.list("/conexiones-television", {
       relaciones: params?.relaciones ?? "cli,pl",
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       altaDesde: params?.altaDesde,
       altaHasta: params?.altaHasta,
       eliminada: params?.eliminada,
@@ -375,10 +445,10 @@ export class ISPKeeperClient {
     cortada?: "Y" | "N";
     cliente?: string;
   }) {
-    return this.get("/conexiones-telefonia", {
+    return this.list("/conexiones-telefonia", {
       relaciones: params?.relaciones ?? "cli,pl",
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       altaDesde: params?.altaDesde,
       altaHasta: params?.altaHasta,
       eliminada: params?.eliminada,
@@ -410,10 +480,10 @@ export class ISPKeeperClient {
     subcat?: number;
     q?: string;
   }) {
-    return this.get("/conexiones-suscripcion", {
+    return this.list("/conexiones-suscripcion", {
       relaciones: params?.relaciones ?? "pl,subcat,cat,cli",
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       altaDesde: params?.altaDesde,
       altaHasta: params?.altaHasta,
       activa: params?.activa,
@@ -458,10 +528,10 @@ export class ISPKeeperClient {
     categoria?: string;
     estado?: string;
   }) {
-    return this.get("/tickets", {
+    return this.list("/tickets", {
       relaciones: params?.relaciones ?? "usu,cat",
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       altaDesde: params?.altaDesde,
       altaHasta: params?.altaHasta,
       categoria: params?.categoria,
@@ -487,9 +557,9 @@ export class ISPKeeperClient {
     logDesde?: string;
     logHasta?: string;
   }) {
-    return this.get("/tickets-log", {
+    return this.list("/tickets-log", {
       page: params?.page,
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
       logDesde: params?.logDesde,
       logHasta: params?.logHasta,
     });
@@ -505,24 +575,24 @@ export class ISPKeeperClient {
 
   // ─── Ticket Metadata ───────────────────────────────────
 
-  async listTicketCategories() {
-    return this.get("/ticket-categorias");
+  async listTicketCategories(params?: Paging) {
+    return this.list("/ticket-categorias", params);
   }
 
   async getTicketCategory(id: string) {
     return this.get(`/ticket-categoria/${id}`);
   }
 
-  async listTicketSubcategories() {
-    return this.get("/ticket-subcategorias");
+  async listTicketSubcategories(params?: Paging) {
+    return this.list("/ticket-subcategorias", params);
   }
 
   async getTicketSubcategory(id: string) {
     return this.get(`/ticket-subcategoria/${id}`);
   }
 
-  async listTicketStatuses() {
-    return this.get("/ticket-estados");
+  async listTicketStatuses(params?: Paging) {
+    return this.list("/ticket-estados", params);
   }
 
   async getTicketStatus(id: string) {
@@ -535,8 +605,10 @@ export class ISPKeeperClient {
     borrado?: "Y" | "N";
     discontinuo?: "Y" | "N";
     q?: string;
-  }) {
-    return this.get("/planes", {
+  } & Paging) {
+    return this.list("/planes", {
+      page: params?.page,
+      per_page: params?.per_page,
       borrado: params?.borrado,
       discontinuo: params?.discontinuo,
       q: params?.q,
@@ -548,39 +620,41 @@ export class ISPKeeperClient {
   async getNetworkStatus(params?: {
     fechaDesdeCaida?: string;
     fechaHastaCaida?: string;
-  }) {
-    return this.get("/estado-red", {
+  } & Paging) {
+    return this.list("/estado-red", {
+      page: params?.page,
+      per_page: params?.per_page,
       fechaDesdeCaida: params?.fechaDesdeCaida,
       fechaHastaCaida: params?.fechaHastaCaida,
     });
   }
 
-  async listNodes(params?: { borrado?: 1 | 0 }) {
-    return this.get("/nodo", params);
+  async listNodes(params?: { borrado?: 1 | 0 } & Paging) {
+    return this.list("/nodo", params);
   }
 
   async getNode(id: string) {
     return this.get(`/nodo/${id}`);
   }
 
-  async listSubnodes(params?: { borrado?: "Y" | "N" }) {
-    return this.get("/subnodo", params);
+  async listSubnodes(params?: { borrado?: "Y" | "N" } & Paging) {
+    return this.list("/subnodo", params);
   }
 
   async getSubnode(id: string) {
     return this.get(`/subnodo/${id}`);
   }
 
-  async listVlans(params?: { borrado?: "Y" | "N" }) {
-    return this.get("/vlan", params);
+  async listVlans(params?: { borrado?: "Y" | "N" } & Paging) {
+    return this.list("/vlan", params);
   }
 
   async getVlan(id: string) {
     return this.get(`/vlan/${id}`);
   }
 
-  async listSvlans(params?: { borrado?: "Y" | "N" }) {
-    return this.get("/svlan", params);
+  async listSvlans(params?: { borrado?: "Y" | "N" } & Paging) {
+    return this.list("/svlan", params);
   }
 
   async getSvlan(id: string) {
@@ -590,7 +664,7 @@ export class ISPKeeperClient {
   // ─── FTTx Infrastructure ────────────────────────────────
 
   async listBackbones(params?: { q?: string } & Paging) {
-    return this.get("/backbone", params);
+    return this.list("/backbone", params);
   }
 
   async getBackbonePons(id: string) {
@@ -598,7 +672,7 @@ export class ISPKeeperClient {
   }
 
   async listPons(params?: { backbone?: string; q?: string } & Paging) {
-    return this.get("/pon", params);
+    return this.list("/pon", params);
   }
 
   async getPonBoxes(id: string) {
@@ -610,7 +684,7 @@ export class ISPKeeperClient {
   }
 
   async listBoxes(params?: { pon?: string; q?: string } & Paging) {
-    return this.get("/caja", params);
+    return this.list("/caja", params);
   }
 
   async getBoxPorts(id: string) {
@@ -622,7 +696,7 @@ export class ISPKeeperClient {
   }
 
   async listPorts(params?: { caja?: string; q?: string } & Paging) {
-    return this.get("/puerto", params);
+    return this.list("/puerto", params);
   }
 
   async getPortBoxPonBackbone(id: string) {
@@ -630,13 +704,13 @@ export class ISPKeeperClient {
   }
 
   async listSeals(params?: { libre?: "Y" | "N"; q?: string } & Paging) {
-    return this.get("/precintos", params);
+    return this.list("/precintos", params);
   }
 
   // ─── Additionals ───────────────────────────────────────
 
-  async listAdditionals() {
-    return this.get("/adicionales");
+  async listAdditionals(params?: Paging) {
+    return this.list("/adicionales", params);
   }
 
   async getAdditional(id: string) {
@@ -645,8 +719,8 @@ export class ISPKeeperClient {
 
   // ─── Warehouses ────────────────────────────────────────
 
-  async listWarehouses() {
-    return this.get("/depositos");
+  async listWarehouses(params?: Paging) {
+    return this.list("/depositos", params);
   }
 
   async getWarehouse(id: string) {
@@ -655,20 +729,20 @@ export class ISPKeeperClient {
 
   // ─── Auxiliary Data ─────────────────────────────────────
 
-  async listLocalities() {
-    return this.get("/localidades");
+  async listLocalities(params?: Paging) {
+    return this.list("/localidades", params);
   }
 
-  async listUsers() {
-    return this.get("/usuarios");
+  async listUsers(params?: Paging) {
+    return this.list("/usuarios", params);
   }
 
   async getUser(id: string) {
     return this.get(`/usuario/${id}`);
   }
 
-  async listBranches() {
-    return this.get("/sucursales");
+  async listBranches(params?: Paging) {
+    return this.list("/sucursales", params);
   }
 
   async getBranch(id: string) {
@@ -677,8 +751,8 @@ export class ISPKeeperClient {
 
   // ─── Payment Methods ────────────────────────────────────
 
-  async listPaymentMethods() {
-    return this.get("/medios-pagos");
+  async listPaymentMethods(params?: Paging) {
+    return this.list("/medios-pagos", params);
   }
 
   async getPaymentMethod(id: string) {
@@ -693,8 +767,8 @@ export class ISPKeeperClient {
     loc?: number;
     iva?: string;
     q?: string;
-  }) {
-    return this.get("/proveedores", params);
+  } & Paging) {
+    return this.list("/proveedores", params);
   }
 
   async getSupplier(id: string, relaciones?: string) {
@@ -711,10 +785,10 @@ export class ISPKeeperClient {
     fechadesde?: string;
     fechahasta?: string;
   }) {
-    return this.get("/facturas-proveedores", {
+    return this.list("/facturas-proveedores", {
       ...params,
       relaciones: params?.relaciones ?? "prov",
-      per_page: params?.per_page ?? 50,
+      per_page: params?.per_page,
     });
   }
 
@@ -726,25 +800,25 @@ export class ISPKeeperClient {
     return this.get("/facturas-proveedores-impuestos", { factura });
   }
 
-  async listSupplierTaxCategories() {
-    return this.get("/facturas-proveedores-impuestos-categorias");
+  async listSupplierTaxCategories(params?: Paging) {
+    return this.list("/facturas-proveedores-impuestos-categorias", params);
   }
 
   // ─── Reference Data ────────────────────────────────────
 
-  async listHowDidYouFindUs() {
-    return this.get("/cliente-tickets/como-conocio");
+  async listHowDidYouFindUs(params?: Paging) {
+    return this.list("/cliente-tickets/como-conocio", params);
   }
 
-  async listPreviousProviders() {
-    return this.get("/cliente-tickets/proveedor-anterior");
+  async listPreviousProviders(params?: Paging) {
+    return this.list("/cliente-tickets/proveedor-anterior", params);
   }
 
-  async listServiceCancellationCategories() {
-    return this.get("/cliente-tickets/categorias-bajas");
+  async listServiceCancellationCategories(params?: Paging) {
+    return this.list("/cliente-tickets/categorias-bajas", params);
   }
 
-  async listExtraConnectionCategories(borrado?: "Y" | "N") {
-    return this.get("/conexiones/categoria-extra", { borrado });
+  async listExtraConnectionCategories(params?: Paging) {
+    return this.list("/conexiones/categoria-extra", params);
   }
 }

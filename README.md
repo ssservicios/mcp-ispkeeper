@@ -98,9 +98,9 @@ Every tool returns one JSON text block wrapped in an envelope:
 { "_source": "ISPKeeper API — live data", "_retrieved_at": "<ISO timestamp>", "_warning": "...", "data": <API response> }
 ```
 
-List endpoints return a Laravel paginator in `data`: the records are in `data.data`, next to `current_page`, `last_page`, `per_page`, `total` and `next_page_url`. Read `total` before concluding that a search found nothing or everything, and walk `page` while `current_page < last_page`. Detail endpoints return the record object directly. A few return a bare array, where `[]` means nothing found (client files, ticket photos/checkin/materials).
+List endpoints return a paginator in `data`: the records are in `data.data`, next to `current_page`, `last_page`, `per_page`, `total`, `from`, `to` and `has_more`. Read `total` before concluding that a search found nothing or everything, and walk `page` while `has_more` is true. `per_page` defaults to 25 (100 in `list_auxiliary_data`) and cannot exceed 100. Detail endpoints return the record object directly. A few return a bare array, where `[]` means nothing found (client files, ticket photos/checkin/materials).
 
-Password fields come back as `"[REDACTED]"` (see `ISPKEEPER_SHOW_SECRETS`). That is intentional, not missing data.
+Passwords, bank account numbers (CBU) and credit card data (security code, expiry) come back as `"[REDACTED]"`. That is intentional, not missing data. `ISPKEEPER_SHOW_SECRETS` only unmasks the passwords.
 
 ### Common tasks
 
@@ -111,7 +111,7 @@ Password fields come back as `"[REDACTED]"` (see `ISPKEEPER_SHOW_SECRETS`). That
 | Include deleted clients | `search_clients` with `borrado: "1"` (default `"0"` hides them) |
 | A client's internet / TV / phone services | `get_client_services` with `service: internet_connections \| tv_connections \| phone_connections` |
 | A client's subscriptions | `get_client_services` with `service: subscriptions` (filters `list_subscriptions` by client; the API has no client-scoped route) |
-| A client's billing history | `get_client_services` with `invoices` or `collections`, without `page`: the tool walks every page and returns all records merged (`pages_fetched`, `truncated`). Pass `page` for a single page of 50 (the API ignores `per_page` there) |
+| A client's billing history | `get_client_services` with `invoices` or `collections`, without `page`: the tool walks every page and returns all records merged (`pages_fetched`, `truncated`). Pass `page` (and optionally `per_page`) for a single page |
 | SSMovil line status, consumption, bonuses | `get_phone_connection` with `include: "imowi"` (live query to the Imowi platform; returns `{ok, data}`) |
 | Chat messages and files of a ticket | `get_ticket` with `include: "chat_attachments"` |
 | NAP box / PON / backbone of an internet connection | `get_internet_connection` → `conexion_boca_ftth` is the FTTx port ID → `get_fttx_trace` with `resource_type: "port"` returns `{puerto, caja, pon, backbone}`. Alternatively `list_internet_connections` with `relaciones: "boc"` nests the port and its box |
@@ -121,10 +121,10 @@ Password fields come back as `"[REDACTED]"` (see `ISPKEEPER_SHOW_SECRETS`). That
 ### Gotchas
 
 - **Drill-down shape:** `list_fttx_infrastructure` with `parent_id` returns the *parent* object with its children nested (`pon` under a backbone, `caja` under a PON, `puerto` under a box), not a paginator. `q`, `page` and `per_page` are ignored in that mode.
-- **FTTx lists are large:** thousands of boxes and tens of thousands of ports. Use `q` or `parent_id`. The tool defaults to `per_page: 50`; the raw API would return 1000.
+- **FTTx lists are large:** thousands of boxes and tens of thousands of ports. Use `q` or `parent_id`. The tool defaults to `per_page: 25`.
 - **`tecnologia` codes are instance-specific:** the docs list R,T,O,H,S,P,D, but a given instance may use others (e.g. H, S, Q, U) and a documented code can match nothing. Look at `conexion_tipo` on existing records first.
 - **Deleted flags differ per resource:** clients use `borrado: "1" | "0"`, most other resources `"Y" | "N"`, nodes `1 | 0`. `list_auxiliary_data` hides this behind `include_deleted: true | false`.
-- **ID parameters are strings** (`client_id: "2"`); numeric filters such as `cat`, `suc` or `cliente` on `list_subscriptions` are numbers.
+- **ID parameters are strings holding an integer** (`client_id: "2"`; negative IDs such as `"-100"` are valid, anything else is rejected); numeric filters such as `cat`, `suc` or `cliente` on `list_subscriptions` are numbers.
 - **Relations:** `relaciones` takes comma-separated codes that expand related records in the same call (e.g. `get_client` with `relaciones: "coninter,contv,contel,consus"`). Codes per resource are in each tool's parameter description and in `ispkeeper-api-spec.md`.
 - **Dates** are `YYYY-MM-DD`. `list_invoices` defaults to types `FA,FX` unless `tipo` is set.
 - **SSMovil** mobile lines are phone connections with an ICCID; the API has no separate mobile service.
@@ -191,7 +191,7 @@ Works on **Windows**, **Linux**, and **WSL** with no changes. Requirements:
 |---------------------|----------|---------|-------------|
 | `ISPKEEPER_API_KEY` | Yes | — | ISPKeeper API key (`x-api-key` header) |
 | `ISPKEEPER_BASE_URL` | No | `https://api.anatod.ar` | Base URL of your ISPKeeper instance |
-| `ISPKEEPER_SHOW_SECRETS` | No | — | Set to `1` to return password fields unmasked. By default any field ending in `pass`, `password`, `secret` or `token` (router, PPPoE, RADIUS, Wi-Fi passwords) is replaced with `[REDACTED]` |
+| `ISPKEEPER_SHOW_SECRETS` | No | — | Set to `1` to return password fields unmasked. By default any field ending in `pass`, `password`, `secret` or `token` (router, PPPoE, RADIUS, Wi-Fi passwords) is replaced with `[REDACTED]`. CBU and credit card fields are always masked, whatever this is set to |
 
 ## Development
 
